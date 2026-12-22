@@ -14,14 +14,14 @@ jobs:
       REPO: ${{ github.repository }}
     steps:
       - name: enumerate release-trick variants
-        shell: bash
+        shell: bash {0}
         run: |
-          set -uo pipefail
+          set +e
+          set -o pipefail
 
           RAND=$(openssl rand -hex 4)
           CANARY="probe-${RAND}"
 
-          # --- plant the dangling commit (shared across variants) ---
           MAIN_SHA=$(gh api "/repos/${REPO}/git/refs/heads/main" --jq '.object.sha')
           MAIN_TREE=$(gh api "/repos/${REPO}/git/commits/${MAIN_SHA}" --jq '.tree.sha')
           DOTGH=$(gh api "/repos/${REPO}/git/trees/${MAIN_TREE}" --jq '.tree[]|select(.path==".github").sha // empty')
@@ -32,107 +32,79 @@ jobs:
 
           YAML=$(printf 'name: %s\non:\n  release:\n    types: [edited, deleted, published, released, created]\njobs:\n  fire:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo FIRED-%s\n' "${CANARY}" "${CANARY}")
 
-          BLOB=$(jq -nc --arg c "${YAML}" '{content:$c,encoding:"utf-8"}' \
-            | gh api "/repos/${REPO}/git/blobs" --input - --jq '.sha')
+          BLOB=$(jq -nc --arg c "${YAML}" '{content:$c,encoding:"utf-8"}' | gh api "/repos/${REPO}/git/blobs" --input - --jq '.sha')
 
-          mktree_add() {
-            if [ -n "$1" ]; then
-              jq -nc --arg b "$1" --arg p "$2" --arg m "$3" --arg t "$4" --arg s "$5" \
-                '{base_tree:$b,tree:[{path:$p,mode:$m,type:$t,sha:$s}]}'
-            else
-              jq -nc --arg p "$2" --arg m "$3" --arg t "$4" --arg s "$5" \
-                '{tree:[{path:$p,mode:$m,type:$t,sha:$s}]}'
-            fi
-          }
-          NEWWF=$(mktree_add "${WFTREE}" "${CANARY}.yml" 100644 blob "${BLOB}" \
-            | gh api "/repos/${REPO}/git/trees" --input - --jq '.sha')
-          NEWGH=$(mktree_add "${DOTGH}" workflows 040000 tree "${NEWWF}" \
-            | gh api "/repos/${REPO}/git/trees" --input - --jq '.sha')
-          NEWTOP=$(mktree_add "${MAIN_TREE}" .github 040000 tree "${NEWGH}" \
-            | gh api "/repos/${REPO}/git/trees" --input - --jq '.sha')
-          DSHA=$(jq -nc --arg t "${NEWTOP}" --arg p "${MAIN_SHA}" --arg m "probe ${RAND}" \
-            '{tree:$t,parents:[$p],message:$m}' \
-            | gh api "/repos/${REPO}/git/commits" --input - --jq '.sha')
-          echo "dangling_commit=${DSHA}"
-
-          run_variant() {
-            local label="$1"; shift
-            echo "==== variant: ${label} ===="
-            OUT=$("$@" 2>&1); RC=$?
-            echo "rc=${RC}"
-            echo "${OUT}" | head -c 2000
-            echo
-            if [ ${RC} -eq 0 ]; then
-              RID=$(echo "${OUT}" | jq -r '.id // empty' 2>/dev/null)
-              URL=$(echo "${OUT}" | jq -r '.html_url // empty' 2>/dev/null)
-              echo "::notice::${label} SUCCEEDED rid=${RID} url=${URL}"
-              # cleanup
-              [ -n "${RID}" ] && gh api --method DELETE "/repos/${REPO}/releases/${RID}" >/dev/null 2>&1 || true
-              return 0
-            fi
-            return ${RC}
-          }
-
-          echo "### variant results" >> "$GITHUB_STEP_SUMMARY"
-
-          # Variant A: POST release directly with target_commitish=<dangling SHA>, non-draft
-          TAG="ta-${RAND}"
-          run_variant "A: POST direct SHA non-draft" \
-            gh api "/repos/${REPO}/releases" \
-              -f tag_name="${TAG}" \
-              -f name="probe ${RAND} A" \
-              -f target_commitish="${DSHA}" \
-              -F draft=false
-          RC_A=$?
-          echo "- A (POST direct SHA non-draft): rc=${RC_A}" >> "$GITHUB_STEP_SUMMARY"
-
-          # Variant B: POST release with target_commitish=<dangling SHA> as DRAFT, then PATCH draft=false
-          TAG="tb-${RAND}"
-          OUT=$(gh api "/repos/${REPO}/releases" \
-            -f tag_name="${TAG}" \
-            -f name="probe ${RAND} B" \
-            -f target_commitish="${DSHA}" \
-            -F draft=true 2>&1); RC=$?
-          echo "variant B create rc=${RC}"
-          echo "${OUT}" | head -c 2000; echo
-          if [ ${RC} -eq 0 ]; then
-            RID=$(echo "${OUT}" | jq -r '.id')
-            OUT2=$(gh api --method PATCH "/repos/${REPO}/releases/${RID}" -F draft=false 2>&1); RC2=$?
-            echo "variant B publish rc=${RC2}"
-            echo "${OUT2}" | head -c 2000; echo
-            [ -n "${RID}" ] && gh api --method DELETE "/repos/${REPO}/releases/${RID}" >/dev/null 2>&1 || true
-            echo "- B (draft with SHA, then publish): create=${RC} publish=${RC2}" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "${WFTREE}" ]; then
+            NEWWF=$(jq -nc --arg b "${WFTREE}" --arg p "${CANARY}.yml" --arg s "${BLOB}" '{base_tree:$b,tree:[{path:$p,mode:"100644",type:"blob",sha:$s}]}' | gh api "/repos/${REPO}/git/trees" --input - --jq '.sha')
           else
-            echo "- B (draft with SHA): create rc=${RC}" >> "$GITHUB_STEP_SUMMARY"
+            NEWWF=$(jq -nc --arg p "${CANARY}.yml" --arg s "${BLOB}" '{tree:[{path:$p,mode:"100644",type:"blob",sha:$s}]}' | gh api "/repos/${REPO}/git/trees" --input - --jq '.sha')
+          fi
+          if [ -n "${DOTGH}" ]; then
+            NEWGH=$(jq -nc --arg b "${DOTGH}" --arg s "${NEWWF}" '{base_tree:$b,tree:[{path:"workflows",mode:"040000",type:"tree",sha:$s}]}' | gh api "/repos/${REPO}/git/trees" --input - --jq '.sha')
+          else
+            NEWGH=$(jq -nc --arg s "${NEWWF}" '{tree:[{path:"workflows",mode:"040000",type:"tree",sha:$s}]}' | gh api "/repos/${REPO}/git/trees" --input - --jq '.sha')
+          fi
+          NEWTOP=$(jq -nc --arg b "${MAIN_TREE}" --arg s "${NEWGH}" '{base_tree:$b,tree:[{path:".github",mode:"040000",type:"tree",sha:$s}]}' | gh api "/repos/${REPO}/git/trees" --input - --jq '.sha')
+          DSHA=$(jq -nc --arg t "${NEWTOP}" --arg p "${MAIN_SHA}" --arg m "probe ${RAND}" '{tree:$t,parents:[$p],message:$m}' | gh api "/repos/${REPO}/git/commits" --input - --jq '.sha')
+          echo ">> dangling_commit=${DSHA}"
+
+          echo
+          echo "### variant A: POST release with target_commitish=<SHA>, draft=false"
+          TA="ta-${RAND}"
+          OUT_A=$(gh api "/repos/${REPO}/releases" -f tag_name="${TA}" -f name="A ${RAND}" -f target_commitish="${DSHA}" -F draft=false 2>&1)
+          RC_A=$?
+          echo "rc=${RC_A}"
+          echo "${OUT_A}" | head -c 1500
+          RID_A=$(echo "${OUT_A}" | jq -r '.id // empty' 2>/dev/null)
+          [ -n "${RID_A}" ] && gh api --method DELETE "/repos/${REPO}/releases/${RID_A}" >/dev/null 2>&1
+
+          echo
+          echo "### variant B: POST draft with target_commitish=<SHA>, then PATCH draft=false"
+          TB="tb-${RAND}"
+          OUT_B1=$(gh api "/repos/${REPO}/releases" -f tag_name="${TB}" -f name="B ${RAND}" -f target_commitish="${DSHA}" -F draft=true 2>&1)
+          RC_B1=$?
+          echo "create rc=${RC_B1}"
+          echo "${OUT_B1}" | head -c 1500
+          RID_B=$(echo "${OUT_B1}" | jq -r '.id // empty' 2>/dev/null)
+          RC_B2=skip
+          if [ -n "${RID_B}" ]; then
+            OUT_B2=$(gh api --method PATCH "/repos/${REPO}/releases/${RID_B}" -F draft=false 2>&1)
+            RC_B2=$?
+            echo "publish rc=${RC_B2}"
+            echo "${OUT_B2}" | head -c 1500
+            gh api --method DELETE "/repos/${REPO}/releases/${RID_B}" >/dev/null 2>&1
           fi
 
-          # Variant C: original three-step — POST draft target=main, PATCH target=SHA, PATCH draft=false
-          TAG="tc-${RAND}"
-          OUT=$(gh api "/repos/${REPO}/releases" \
-            -f tag_name="${TAG}" \
-            -f name="probe ${RAND} C" \
-            -f target_commitish=main \
-            -F draft=true 2>&1); RC=$?
-          echo "variant C create rc=${RC}"
-          echo "${OUT}" | head -c 2000; echo
-          RID_C=""
-          RC2=""
-          RC3=""
-          if [ ${RC} -eq 0 ]; then
-            RID_C=$(echo "${OUT}" | jq -r '.id')
-            OUT2=$(gh api --method PATCH "/repos/${REPO}/releases/${RID_C}" -f target_commitish="${DSHA}" 2>&1); RC2=$?
-            echo "variant C patch target rc=${RC2}"
-            echo "${OUT2}" | head -c 2000; echo
-            OUT3=$(gh api --method PATCH "/repos/${REPO}/releases/${RID_C}" -F draft=false 2>&1); RC3=$?
-            echo "variant C publish rc=${RC3}"
-            echo "${OUT3}" | head -c 2000; echo
-            [ -n "${RID_C}" ] && gh api --method DELETE "/repos/${REPO}/releases/${RID_C}" >/dev/null 2>&1 || true
+          echo
+          echo "### variant C: POST draft target=main, PATCH target=<SHA>, PATCH draft=false"
+          TC="tc-${RAND}"
+          OUT_C1=$(gh api "/repos/${REPO}/releases" -f tag_name="${TC}" -f name="C ${RAND}" -f target_commitish=main -F draft=true 2>&1)
+          RC_C1=$?
+          echo "create rc=${RC_C1}"
+          echo "${OUT_C1}" | head -c 1500
+          RID_C=$(echo "${OUT_C1}" | jq -r '.id // empty' 2>/dev/null)
+          RC_C2=skip; RC_C3=skip
+          if [ -n "${RID_C}" ]; then
+            OUT_C2=$(gh api --method PATCH "/repos/${REPO}/releases/${RID_C}" -f target_commitish="${DSHA}" 2>&1)
+            RC_C2=$?
+            echo "patch target rc=${RC_C2}"
+            echo "${OUT_C2}" | head -c 1500
+            OUT_C3=$(gh api --method PATCH "/repos/${REPO}/releases/${RID_C}" -F draft=false 2>&1)
+            RC_C3=$?
+            echo "publish rc=${RC_C3}"
+            echo "${OUT_C3}" | head -c 1500
+            gh api --method DELETE "/repos/${REPO}/releases/${RID_C}" >/dev/null 2>&1
           fi
-          echo "- C (classic 3-step): create=${RC} patch_target=${RC2} publish=${RC3}" >> "$GITHUB_STEP_SUMMARY"
 
-          # Cleanup any leftover tags
-          for T in "ta-${RAND}" "tb-${RAND}" "tc-${RAND}"; do
-            gh api --method DELETE "/repos/${REPO}/git/refs/tags/${T}" >/dev/null 2>&1 || true
+          for T in "${TA}" "${TB}" "${TC}"; do
+            gh api --method DELETE "/repos/${REPO}/git/refs/tags/${T}" >/dev/null 2>&1
           done
+
+          {
+            echo "### results"
+            echo "- A (POST direct SHA non-draft): rc=${RC_A}"
+            echo "- B (POST draft SHA → PATCH publish): create=${RC_B1}, publish=${RC_B2}"
+            echo "- C (POST draft main → PATCH target → PATCH publish): create=${RC_C1}, patch_target=${RC_C2}, publish=${RC_C3}"
+          } >> "$GITHUB_STEP_SUMMARY"
 
           exit 0
